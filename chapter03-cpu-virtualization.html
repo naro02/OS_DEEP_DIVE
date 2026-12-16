@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CPU Virtualization · OS Deep Dive</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<main id="content" class="chapter">
+  <nav class="breadcrumb" aria-label="Site navigation"><a href="index.html">← All chapters</a></nav>
+  <header>
+    <p class="kicker">Chapter 03 · Virtualization</p>
+    <h1>CPU Virtualization</h1>
+    <p class="lede">How a single core gives Chrome, VS Code, and Spotify the illusion that each has a CPU.</p>
+  </header>
+  <nav class="outline" aria-labelledby="outline-title">
+    <h2 id="outline-title">On this page</h2>
+    <ul><li><a href="#overview">The OS and time sharing</a></li><li><a href="#control">How the kernel regains control</a></li><li><a href="#context">Mode transitions and context switches</a></li><li><a href="#recall">Predict before you reveal</a></li></ul>
+  </nav>
+  <article aria-label="Revision notes">
+    <section id="overview" aria-labelledby="overview-title">
+      <h2 id="overview-title">The OS and time sharing</h2>
+      <p>The kernel mediates access to hardware and exposes abstractions such as processes, virtual addresses, threads, and files. OSTEP introduces three themes: virtualization (present useful virtual resources), concurrency (coordinate activities sharing resources), and persistence (keep data beyond execution). The tutoring path used Chapter 2 as its spine and borrowed deeper chapters as needed. Persistence, design goals, history, and the chapter summary appeared as roadmap items.</p><ol class="flow"><li>Process A runs</li><li>Process B runs</li><li>A resumes</li><li>B resumes</li></ol><p>On one core, execution is interleaved. The run interval allocated by a scheduling policy is a <strong>time quantum</strong>. Timer events let the kernel regain control even from a process computing forever. A timer event gives the scheduler an opportunity to decide. A switch is needed only if a different execution context is selected.</p>
+    </section>
+
+    <section id="control" aria-labelledby="control-title">
+      <h2 id="control-title">How the kernel regains control</h2>
+      <ol class="flow"><li>P1 executes in user mode</li><li>Timer raises a hardware interrupt</li><li>CPU saves a minimal return context and enters the kernel through an architecture-defined handler</li><li>Handler and scheduler decide whether to continue P1 or run another eligible thread</li><li>Kernel restores the selected context and returns to user mode</li></ol><p>The hardware delivers the interrupt. The OS scheduler chooses the next thread. The timer and save/restore path are mechanisms. Round-robin, priority, and continuing the current thread are policy decisions. Voluntary yield, blocking for I/O, exit, and newly runnable higher-priority work can also trigger scheduling.</p><div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table><thead><tr><th scope="col">Event</th><th scope="col">Origin</th><th scope="col">Example</th></tr></thead><tbody><tr><td>System call</td><td>Synchronous request by running code</td><td><code>read()</code> invokes a kernel service through a designated entry, such as x86-64 <code>syscall</code>.</td></tr><tr><td>Interrupt</td><td>Asynchronous hardware event</td><td>A timer tick or device completion can arrive independently of the current instruction.</td></tr><tr><td>Exception</td><td>Synchronous event caused by an instruction</td><td>A page fault or illegal instruction is handled in the context of the access that caused it.</td></tr></tbody></table></div><p>User mode restricts privileged instructions, device access, and arbitrary memory access. Hardware privilege checks let the kernel authorize operations and isolate programs. A system call can complete immediately or block: when P1 calls <code>read()</code> on a device, the scheduler may run P2, a device interrupt can make P1 runnable, and P1 can resume the syscall when scheduled.</p>
+    </section>
+
+    <section id="context" aria-labelledby="context-title">
+      <h2 id="context-title">Mode transitions and context switches</h2>
+      <p>A <strong>mode transition</strong> changes privilege level. A <strong>context switch</strong> changes the scheduled execution context. The kernel saves the program counter or return address, stack pointer, general registers and status flags as needed, plus architecture-specific state such as SIMD registers when applicable. Hardware and kernel code split this work. The PCB tracks process information, and saved state can live in a thread structure, kernel stack or trap frame. Restoring registers lets P1 resume with its intermediate values intact.</p><div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table><thead><tr><th scope="col">Scenario</th><th scope="col">Privilege transitions</th><th scope="col">Context switches</th></tr></thead><tbody><tr><td>P1 syscall returns directly to P1</td><td>2</td><td>0</td></tr><tr><td>Timer interrupt returns to P1</td><td>2</td><td>0</td></tr><tr><td>Timer on P1 causes P2 to run in user mode</td><td>2</td><td>1 (P1 → P2)</td></tr></tbody></table></div><p>The count assumes the simplified user-to-kernel-to-user path in the lesson. The scheduler runs as kernel code. Register saves/restores, scheduling, cache disruption, and possible TLB effects all cost time. In the lesson’s 90 ms work + 10 ms overhead example, useful work accounts for 90% of elapsed time. Smaller time slices may improve responsiveness while increasing switch frequency.</p>
+    </section>
+
+    <section id="recall" aria-labelledby="recall-title">
+      <h2 id="recall-title">Predict before you reveal</h2>
+      <details><summary>P1 loops forever. Can it keep a preemptive OS from running P2?</summary><div class="answer"><p>A timer interrupt transfers control to the kernel without P1 volunteering. If P2 is runnable and the scheduler selects it, the kernel switches contexts.</p></div></details><details><summary>Who chooses P2, and what happens if P2 is blocked waiting for I/O?</summary><div class="answer"><p>The scheduler chooses from eligible runnable work. A blocked process becomes eligible after the event it is waiting for, such as device completion.</p></div></details><details><summary>The CPU raises a page fault while P1 is executing. Is that a timer interrupt or an immediate process switch?</summary><div class="answer"><p>It is a synchronous exception. A recoverable in-memory fault can return to P1 directly. A fault that waits for I/O may cause P1 to block and another thread to run.</p></div></details>
+    </section>
+  </article>
+  <footer>
+    <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/intro.pdf">OSTEP introduction</a>
+    <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/cpu-mechanisms.pdf">OSTEP limited direct execution</a>
+  </footer>
+</main>
+</body>
+</html>
