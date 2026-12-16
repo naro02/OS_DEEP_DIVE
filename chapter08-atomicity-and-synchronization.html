@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Atomicity and Synchronization · OS Deep Dive</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<main id="content" class="chapter">
+  <nav class="breadcrumb" aria-label="Site navigation"><a href="index.html">← All chapters</a></nav>
+  <header>
+    <p class="kicker">Chapter 08 · Concurrency</p>
+    <h1>Atomicity and Synchronization</h1>
+    <p class="lede">A single indivisible operation can be correct while the sequence around it still violates a shared invariant.</p>
+  </header>
+  <nav class="outline" aria-labelledby="outline-title">
+    <h2 id="outline-title">On this page</h2>
+    <ul><li><a href="#counter">When one atomic operation is enough</a></li><li><a href="#withdraw">The ₹500 balance and two ₹400 withdrawals</a></li><li><a href="#recall">Choose the scope of synchronization</a></li></ul>
+  </nav>
+  <article aria-label="Revision notes">
+    <section id="counter" aria-labelledby="counter-title">
+      <h2 id="counter-title">When one atomic operation is enough</h2>
+      <p>Each <code>fetch_add</code> is one atomic read–modify–write. If two workers add 1 exactly 1,000 times each, starting at 0, the value after both join is 2,000. The machine can order their updates without the caller taking a mutex for every increment. In the practice program starting from 1 with two million total increments, the corresponding result is 2,000,001.</p><pre><code>atomic&lt;int&gt; counter{0};
+
+void increment() {
+    for (int i = 0; i &lt; 1000; i++) {
+        counter.fetch_add(1);
+    }
+}</code></pre><p>For a counter alone, <code>memory_order_relaxed</code> is enough to prevent lost increments. Relaxed ordering does not publish unrelated data. A mutex-protected plain <code>int</code> with <code>lock_guard</code> is also correct if every concurrent access follows the locking protocol. Prefer explicit standard headers such as <code>&lt;atomic&gt;</code> or <code>&lt;mutex&gt;</code> for portable examples.</p>
+    </section>
+
+    <section id="withdraw" aria-labelledby="withdraw-title">
+      <h2 id="withdraw-title">The ₹500 balance and two ₹400 withdrawals</h2>
+      <p>Separate atomic operations can interleave. Both threads can observe 500 before either subtracts. Both subtract 400 and the balance becomes −300. The requirement is to check and deduct as one logical transaction.</p><ol class="flow"><li>T1 reads ₹500</li><li>T2 reads ₹500</li><li>T1 subtracts ₹400</li><li>T2 subtracts ₹400 → ₹−300</li></ol><p>One solution locks the entire check and update. Another uses compare-and-exchange on the single balance. A successful compare-and-exchange commits only when the observed balance is still current. Failure updates the expected value from the atomic balance, then the loop rechecks whether enough funds remain. The weak form can also fail spuriously, so retry on failure.</p><pre><code>#include &lt;atomic&gt;
+using namespace std;
+
+atomic&lt;int&gt; balance{500};
+
+bool withdraw(int amount) {
+    if (amount &lt;= 0) return false;
+    int current = balance.load();
+
+    while (current &gt;= amount) {
+        if (balance.compare_exchange_weak(
+                current, current - amount)) {
+            return true;
+        }
+    }
+
+    return false;
+}</code></pre>
+    </section>
+
+    <section id="recall" aria-labelledby="recall-title">
+      <h2 id="recall-title">Choose the scope of synchronization</h2>
+      <details><summary>T1’s CAS wins at ₹500. What does T2 see next?</summary><div class="answer"><p>T1 changes the balance to ₹100. T2’s attempted CAS expecting ₹500 fails, refreshes its expected value to ₹100 in this trace, and rejects the withdrawal.</p></div></details><details><summary>Can two separately atomic fields together maintain a joint invariant?</summary><div class="answer"><p>Separate atomic operations alone leave an interleaving window. Use one mutex or design a single atomic representation and protocol that covers both fields.</p></div></details><details><summary>How is ordering cooking and serving different from an atomic update?</summary><div class="answer"><p>The waiter needs to observe a completion event. A semaphore stores a permit, or a condition variable can wait for a protected ready predicate. An atomic increment solves indivisibility of one counter update.</p></div></details>
+    </section>
+  </article>
+  <footer>
+    <a href="https://eel.is/c++draft/atomics.types.operations">C++ atomic operations</a>
+    <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/threads-locks.pdf">OSTEP Locks</a>
+  </footer>
+</main>
+</body>
+</html>
