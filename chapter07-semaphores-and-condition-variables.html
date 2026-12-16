@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Semaphores and Condition Variables · OS Deep Dive</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<main id="content" class="chapter">
+  <nav class="breadcrumb" aria-label="Site navigation"><a href="index.html">← All chapters</a></nav>
+  <header>
+    <p class="kicker">Chapter 07 · Concurrency</p>
+    <h1>Semaphores and Condition Variables</h1>
+    <p class="lede">The waiter may start first, but serving must happen after the chef finishes. Compare three ways to express that order.</p>
+  </header>
+  <nav class="outline" aria-labelledby="outline-title">
+    <h2 id="outline-title">On this page</h2>
+    <ul><li><a href="#permits">Mutex ownership and semaphore permits</a></li><li><a href="#chef">Chef–Waiter with a remembered permit</a></li><li><a href="#condition">Condition variables and remembered state</a></li><li><a href="#notify">Notification, mutex ownership, and execution</a></li><li><a href="#atomic-wait">C++20 alternative for a one-way flag</a></li></ul>
+  </nav>
+  <article aria-label="Revision notes">
+    <section id="permits" aria-labelledby="permits-title">
+      <h2 id="permits-title">Mutex ownership and semaphore permits</h2>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table><thead><tr><th scope="col">Primitive</th><th scope="col">What it represents</th><th scope="col">Who can signal or release</th></tr></thead><tbody><tr><td>Mutex</td><td>Exclusive ownership of a critical section</td><td>Only the owner may unlock a C++ mutex.</td></tr><tr><td>Counting semaphore</td><td>Available permits, such as three database connection slots</td><td>A different thread may release a permit. Keep counts within the protocol’s capacity.</td></tr><tr><td>Binary semaphore</td><td>One permit under a binary protocol</td><td>Can post an event with initial count 0, or regulate one-at-a-time access with count 1.</td></tr><tr><td>Condition variable</td><td>A place to sleep until shared state may satisfy a predicate</td><td>A notifying thread signals waiters. The application state records readiness.</td></tr></tbody></table></div><p>With a database pool initialized to three, acquire before borrowing and release after returning each connection. Protect the structure that chooses a specific connection if concurrent access requires it. A binary semaphore built as <code>std::binary_semaphore</code> is an alias for <code>std::counting_semaphore&lt;1&gt;</code>. Supplying 0 in its constructor starts with no permit.</p>
+    </section>
+
+    <section id="chef" aria-labelledby="chef-title">
+      <h2 id="chef-title">Chef–Waiter with a remembered permit</h2>
+      <p>Starting with an unlocked mutex lets the waiter win the race and serve early. Having both threads acquire it works only if the chef gets it first. Having the main thread lock the gate and the chef unlock it violates mutex ownership. That operation has undefined behavior. Use a semaphore so the producer of the event supplies the permit.</p><pre><code>#include &lt;iostream&gt;
+#include &lt;thread&gt;
+#include &lt;semaphore&gt;
+using namespace std;
+
+binary_semaphore foodReady(0);
+
+void chef() {
+    cout &lt;&lt; "Chef: Cooking food...\n";
+
+    // Prepare the food
+
+    cout &lt;&lt; "Chef: Food is ready!\n";
+    foodReady.release();
+}
+
+void waiter() {
+    foodReady.acquire();
+
+    cout &lt;&lt; "Waiter: Serving food...\n";
+}
+
+int main() {
+    thread t1(chef);
+    thread t2(waiter);
+
+    t1.join();
+    t2.join();
+}</code></pre><ol class="flow"><li>Waiter waits on zero permits</li><li>Chef finishes cooking</li><li>Chef releases a permit</li><li>Waiter consumes the permit and serves</li></ol><details><summary>The chef finishes before the waiter even starts. Do we lose the signal?</summary><div class="answer"><p>No. The permit becomes available and remains until acquired. Another <code>release()</code> without consumption would violate a one-permit signaling protocol.</p></div></details>
+    </section>
+
+    <section id="condition" aria-labelledby="condition-title">
+      <h2 id="condition-title">Condition variables and remembered state</h2>
+      <p>A notification sent when nobody is waiting is not queued for a later waiter. Save <code>foodReady = true</code> under a mutex so a waiter arriving later sees the predicate is already true. The wait releases the mutex and enters the wait atomically with respect to notification. Before returning it reacquires the mutex and checks the predicate. This closes the gap between observing false and beginning to wait, while allowing the chef to get the mutex.</p><pre><code>#include &lt;iostream&gt;
+#include &lt;thread&gt;
+#include &lt;mutex&gt;
+#include &lt;condition_variable&gt;
+using namespace std;
+
+mutex m;
+condition_variable cv;
+bool foodReady = false;
+
+void chef() {
+    cout &lt;&lt; "Chef: Cooking...\n";
+
+    // Cooking completes
+
+    {
+        lock_guard&lt;mutex&gt; lock(m);
+        foodReady = true;
+    }
+
+    cv.notify_one();
+}
+
+void waiter() {
+    unique_lock&lt;mutex&gt; lock(m);
+
+    cv.wait(lock, [] {
+        return foodReady;
+    });
+
+    cout &lt;&lt; "Waiter: Serving food...\n";
+}
+
+int main() {
+    thread t1(chef);
+    thread t2(waiter);
+
+    t1.join();
+    t2.join();
+}</code></pre><p>A bare <code>cv.wait(lock)</code> with no predicate can miss an early notification and can return spuriously. Use <code>cv.wait(lock, predicate)</code> or <code>while (!predicate()) cv.wait(lock);</code>. The check also matters after a genuine wakeup: another consumer can acquire the mutex first and consume the event or set <code>ready</code> back to false. The woken thread must go back to sleep if there is no work.</p>
+    </section>
+
+    <section id="notify" aria-labelledby="notify-title">
+      <h2 id="notify-title">Notification, mutex ownership, and execution</h2>
+      <p>If the notifier holds the mutex when it calls <code>notify_one()</code>, the waiter can be unblocked, but it cannot finish <code>wait</code> until it reacquires that mutex. Becoming eligible and running are separate. Updating the predicate under the lock and notifying after releasing it often avoids waking a thread only to contend immediately. Notifying while holding the lock is also correct in this example. Longer-lived code must ensure the condition variable stays alive and use a protocol suited to its predicates.</p><details><summary>T1, T2, and T3 wait for ready. What does notify_one() do? What about notify_all()?</summary><div class="answer"><p><code>notify_one()</code> unblocks one waiter if present, without specifying which one. <code>notify_all()</code> unblocks all current waiters. They contend for the mutex one at a time and proceed only if their predicate holds. Broadcasting may be appropriate when multiple threads can proceed or wait on different conditions, and can cause extra wakeups.</p></div></details><details><summary>Producer notifies T1, but T2 takes the item before T1 reacquires the lock. What happens?</summary><div class="answer"><p>T1 wakes, reacquires the lock, sees the predicate is false, and waits again.</p></div></details>
+    </section>
+
+    <section id="atomic-wait" aria-labelledby="atomic-wait-title">
+      <h2 id="atomic-wait-title">C++20 alternative for a one-way flag</h2>
+      <p>When the entire condition is one atomic value, C++20 <code>wait</code> and <code>notify_one</code> can express the one-way transition. Update the value first. This works here because the flag stays true once cooking finishes.</p><pre><code>#include &lt;iostream&gt;
+#include &lt;thread&gt;
+#include &lt;atomic&gt;
+using namespace std;
+
+atomic&lt;bool&gt; foodReady{false};
+
+void chef() {
+    cout &lt;&lt; "Chef: Cooking...\n";
+
+    // Cooking completes
+
+    foodReady.store(true);
+    foodReady.notify_one();
+}
+
+void waiter() {
+    foodReady.wait(false);
+
+    cout &lt;&lt; "Waiter: Serving food...\n";
+}
+
+int main() {
+    thread t1(chef);
+    thread t2(waiter);
+
+    t1.join();
+    t2.join();
+}</code></pre><p>For multiple fields or a more involved invariant, a mutex-protected predicate is easier to reason about. The examples use a single chef and waiter. A permit model and a persistent ready flag differ when many waiters or repeated events are involved.</p>
+    </section>
+  </article>
+  <footer>
+    <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/threads-cv.pdf">OSTEP condition variables</a>
+    <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/threads-sema.pdf">OSTEP semaphores</a>
+    <a href="https://eel.is/c++draft/thread.condition">C++ condition variables</a>
+  </footer>
+</main>
+</body>
+</html>
