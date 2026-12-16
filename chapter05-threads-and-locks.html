@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Threads and Locks · OS Deep Dive</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<main id="content" class="chapter">
+  <nav class="breadcrumb" aria-label="Site navigation"><a href="index.html">← All chapters</a></nav>
+  <header>
+    <p class="kicker">Chapter 05 · Concurrency</p>
+    <h1>Threads and Locks</h1>
+    <p class="lede">Trace two execution streams through one increment, then see which primitive can make it safe.</p>
+  </header>
+  <nav class="outline" aria-labelledby="outline-title">
+    <h2 id="outline-title">On this page</h2>
+    <ul><li><a href="#execution">Interleaving and shared state</a></li><li><a href="#mutex">Critical sections and mutexes</a></li><li><a href="#implementation">What a lock is built from</a></li><li><a href="#recall">Predict before you reveal</a></li></ul>
+  </nav>
+  <article aria-label="Revision notes">
+    <section id="execution" aria-labelledby="execution-title">
+      <h2 id="execution-title">Interleaving and shared state</h2>
+      <p>Concurrency means multiple activities are in progress over an interval. On a single core their instructions can interleave. On multiple cores they can execute in parallel. Processes usually have separate virtual address spaces. Threads in one process share globals, heap, code, and open descriptors, while each thread has its own registers, program counter, and stack. A stack is per thread, but a pointer into it can still be shared inside the process.</p><div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table><thead><tr><th scope="col">Step</th><th scope="col">T1</th><th scope="col">T2</th><th scope="col">counter</th></tr></thead><tbody><tr><td>1</td><td>Load 0</td><td></td><td>0</td></tr><tr><td>2</td><td></td><td>Load 0</td><td>0</td></tr><tr><td>3</td><td>Compute 1</td><td>Compute 1</td><td>0</td></tr><tr><td>4</td><td>Store 1</td><td></td><td>1</td></tr><tr><td>5</td><td></td><td>Store 1</td><td>1</td></tr></tbody></table></div><p>A conceptual read–modify–write increment can lose one update. In C++, actual concurrent unsynchronized non-atomic read/write or write/write is a <strong>data race</strong> with undefined behavior. The trace illustrates the mistake and is not a guaranteed outcome. A race condition is the broader concept of correctness depending on timing.</p>
+    </section>
+
+    <section id="mutex" aria-labelledby="mutex-title">
+      <h2 id="mutex-title">Critical sections and mutexes</h2>
+      <p>The critical section is the operation on shared state that must be coordinated. A mutex grants one owner at a time. Acquire it before touching the invariant and release it after the update. The tutoring example ran two threads doing 100,000 increments each and joined both before reading the expected 200,000.</p><pre><code>#include &lt;iostream&gt;
+#include &lt;thread&gt;
+#include &lt;mutex&gt;
+using namespace std;
+
+int counter = 0;
+mutex mtx;
+
+void increment() {
+    for (int i = 0; i &lt; 100000; i++) {
+        lock_guard&lt;mutex&gt; lock(mtx);
+        counter++;
+    }
+}
+
+int main() {
+    thread t1(increment);
+    thread t2(increment);
+
+    t1.join();
+    t2.join();
+
+    cout &lt;&lt; counter &lt;&lt; "\n";
+}</code></pre><div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table><thead><tr><th scope="col">Property</th><th scope="col">Meaning</th></tr></thead><tbody><tr><td>Mutual exclusion</td><td>At most one thread enters the protected section at a time.</td></tr><tr><td>Progress</td><td>If the section is empty and contenders can run, admission must eventually be decided.</td></tr><tr><td>Bounded waiting</td><td>After a request, a finite bound limits how often other threads can enter first. A basic mutex need not promise it.</td></tr></tbody></table></div><p>RAII ties unlocking to scope exit: <code>lock_guard</code> is the simple choice, <code>scoped_lock</code> can acquire several locks with deadlock avoidance, and <code>unique_lock</code> can unlock/relock and works with <code>condition_variable</code>. <code>join()</code> waits for completion. It does not serialize the workers’ updates.</p>
+    </section>
+
+    <section id="implementation" aria-labelledby="implementation-title">
+      <h2 id="implementation-title">What a lock is built from</h2>
+      <p>A shared plain Boolean with <code>while (locked) {}</code> followed by <code>locked = true</code> is broken: T1 and T2 can both observe false before claiming it, and the plain variable itself races. An atomic load followed by an atomic store still leaves a check-then-set gap. A test-and-set atomically returns the old state and marks the lock taken. CAS is another hardware-supported read–modify–write operation.</p><pre><code>#include &lt;atomic&gt;
+using namespace std;
+
+atomic_flag locked = ATOMIC_FLAG_INIT;
+
+void lock() {
+    while (locked.test_and_set(memory_order_acquire)) {
+        // Spin while lock is held
+    }
+}
+
+void unlock() {
+    locked.clear(memory_order_release);
+}</code></pre><p>The spinlock’s successful acquire and release publish protected updates to the next owner. A spinlock consumes CPU while waiting. A blocking mutex can park a waiter and wake it later, with scheduling overhead. Real mutexes may first try a fast atomic path, briefly spin, then park. Choosing depends on expected wait, core availability, and contention. In the 100 ms example a blocking lock is normally appropriate.</p>
+    </section>
+
+    <section id="recall" aria-labelledby="recall-title">
+      <h2 id="recall-title">Predict before you reveal</h2>
+      <details><summary>T1 is preempted inside the critical section. Does T2 inherit the lock?</summary><div class="answer"><p>T1 keeps ownership. T2 blocks or spins. The scheduler must let T1 run again so it can finish and unlock. On one core useful work cannot come from spinning while the owner remains off-CPU.</p></div></details><details><summary>Could a lock be safe but let one thread wait indefinitely?</summary><div class="answer"><p>Yes. Mutual exclusion says who can be inside together. Fair admission and bounded waiting are additional properties.</p></div></details><details><summary>When is a single atomic increment enough?</summary><div class="answer"><p>When the only shared invariant is the counter update. Protect a multi-step operation or its wider state as a unit if it has a joint invariant.</p></div></details>
+    </section>
+  </article>
+  <footer>
+    <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/threads-intro.pdf">OSTEP Threads</a>
+    <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/threads-locks.pdf">OSTEP Locks</a>
+  </footer>
+</main>
+</body>
+</html>
