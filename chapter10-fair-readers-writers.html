@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Readers–Writers · Fair Admission · OS Deep Dive</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<main id="content" class="chapter">
+  <nav class="breadcrumb" aria-label="Site navigation"><a href="index.html">← All chapters</a></nav>
+  <header>
+    <p class="kicker">Chapter 10 · Concurrency</p>
+    <h1>Readers–Writers · Fair Admission</h1>
+    <p class="lede">Practice the short semaphore solution first. Then use the explicit-queue version to explain when FIFO is really guaranteed.</p>
+  </header>
+  <nav class="outline" aria-labelledby="outline-title">
+    <h2 id="outline-title">On this page</h2>
+    <ul><li><a href="#policy">Fair admission and reader batching</a></li><li><a href="#turnstile">Interview implementation: semaphore turnstile</a></li><li><a href="#walkthrough">Trace W1, R3, and W2</a></li><li><a href="#fifo">Explicit FIFO with a queue and condition variables</a></li></ul>
+  </nav>
+  <article aria-label="Revision notes">
+    <section id="policy" aria-labelledby="policy-title">
+      <h2 id="policy-title">Fair admission and reader batching</h2>
+      <p>Fairness concerns admission to the database. The OS can still interleave instructions in any order. A writer is a boundary between batches of readers. Consecutive readers can share access and need not alternate with writers.</p><ol class="flow"><li>R1 + R2 read</li><li>W1 writes</li><li>R3 reads</li><li>W2 writes</li><li>R4 reads</li></ol><p>This is the admission order for <code>R1 → R2 → W1 → R3 → W2 → R4</code> when those requests are queued in that order. If the waiting queue after W1 is <code>[R3]</code> and R4 arrives, R4 joins its tail. With no intervening W2, R3 and R4 can form one batch after W1. If only R1 finishes while R2 is still active, W1 must wait for R2 too. A reader arriving behind W1 cannot join R2 ahead of W1.</p>
+    </section>
+
+    <section id="turnstile" aria-labelledby="turnstile-title">
+      <h2 id="turnstile-title">Interview implementation: semaphore turnstile</h2>
+      <pre><code>binary_semaphore serviceQueue(1);
+binary_semaphore resource(1);
+mutex readerMutex;
+
+int readerCount = 0;
+void reader() {
+    serviceQueue.acquire();
+
+    {
+        lock_guard&lt;mutex&gt; lock(readerMutex);
+
+        readerCount++;
+
+        if (readerCount == 1)
+            resource.acquire();
+    }
+
+    serviceQueue.release();
+
+    // Read database
+    performRead();
+
+    {
+        lock_guard&lt;mutex&gt; lock(readerMutex);
+
+        readerCount--;
+
+        if (readerCount == 0)
+            resource.release();
+    }
+}
+void writer() {
+    serviceQueue.acquire();
+    resource.acquire();
+
+    serviceQueue.release();
+
+    // Write database
+    performWrite();
+
+    resource.release();
+}</code></pre><p>Both arrivals acquire <code>serviceQueue</code>. The first reader reserves <code>resource</code> for all readers, and the last reader releases it. Writers hold the admission gate while acquiring the resource and release the gate before writing. <code>readerMutex</code> protects the reader count. These snippets assume C++20 and normal completion. The gate prevents barging past its current owner. The C++ semaphore contract gives no FIFO wake-up order among waiters at the same gate, so this sketch alone does not prove strict FIFO or starvation freedom under arbitrary scheduling.</p>
+    </section>
+
+    <section id="walkthrough" aria-labelledby="walkthrough-title">
+      <h2 id="walkthrough-title">Trace W1, R3, and W2</h2>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table><thead><tr><th scope="col">Event</th><th scope="col">Admission gate</th><th scope="col">Resource</th></tr></thead><tbody><tr><td>R1 and R2 read</td><td>Open</td><td>Reader group</td></tr><tr><td>W1 enters the gate</td><td>W1 holds it while blocked</td><td>Reader group</td></tr><tr><td>R3 arrives</td><td>R3 waits at its first line</td><td>Reader group</td></tr><tr><td>Last active reader exits</td><td>W1 can complete admission</td><td>W1 acquires resource</td></tr><tr><td>W1 releases the gate and writes</td><td>R3 acquires it and blocks on resource</td><td>W1</td></tr><tr><td>W2 arrives after R3 holds the gate</td><td>W2 waits at the gate</td><td>W1</td></tr><tr><td>W1 finishes</td><td>R3 takes resource and opens the gate</td><td>R3 reads</td></tr><tr><td>W2 enters the gate</td><td>W2 waits on resource</td><td>R3, until the reader group drains</td></tr></tbody></table></div><p>W2 cannot overtake an R3 that already holds the gate. Releasing a permit makes acquisition possible, but does not guarantee immediate scheduling or a particular winner among multiple eligible waiters.</p><details><summary>Final tutoring checkpoint: W1 holds the gate and waits for resource. Can R1 finish and release it?</summary><div class="answer"><p>Yes. The exit path acquires only <code>readerMutex</code>. W1 holds the gate and waits for <code>resource</code>, but holds no reader mutex. Therefore R1 can decrement the count and release the resource if it is last. Conversely, a first reader waiting for the resource under <code>readerMutex</code> can progress when the active writer releases the resource. The writer’s exit needs neither the gate nor the reader mutex. This assumes the operations eventually finish and the scheduler lets enabled code run.</p></div></details>
+    </section>
+
+    <section id="fifo" aria-labelledby="fifo-title">
+      <h2 id="fifo-title">Explicit FIFO with a queue and condition variables</h2>
+      <p>Give each request a type, grant flag, and condition variable. Enqueue readers and writers under the same mutex. Concurrent unprotected pushes are a C++ data race and can corrupt the queue. FIFO refers to the order requests register under that mutex, not wall-clock arrival of competing callers. Pop one front writer or a consecutive prefix of readers. The version below starts a new batch only once all previously admitted readers leave. It may leave possible read concurrency unused while a reader batch is active.</p><pre><code>#include &lt;iostream&gt;
+#include &lt;mutex&gt;
+#include &lt;condition_variable&gt;
+#include &lt;deque&gt;
+#include &lt;memory&gt;
+using namespace std;
+
+enum class Type { READER, WRITER };
+
+struct Request {
+    Type type;
+    bool granted = false;
+    condition_variable cv;
+
+    explicit Request(Type t) : type(t) {}
+};
+
+class FairRWLock {
+    mutex mtx;
+    deque&lt;shared_ptr&lt;Request&gt;&gt; waitingQueue;
+
+    int activeReaders = 0;
+    bool writerActive = false;
+
+    // Called only while holding mtx
+    void admitNext() {
+        if (writerActive || activeReaders &gt; 0)
+            return;
+
+        if (waitingQueue.empty())
+            return;
+
+        // Writer at front: admit only that writer
+        if (waitingQueue.front()-&gt;type == Type::WRITER) {
+            auto req = waitingQueue.front();
+            waitingQueue.pop_front();
+
+            writerActive = true;
+            req-&gt;granted = true;
+            req-&gt;cv.notify_one();
+            return;
+        }
+
+        // Readers at front: admit consecutive readers
+        while (!waitingQueue.empty() &amp;&amp;
+               waitingQueue.front()-&gt;type == Type::READER) {
+
+            auto req = waitingQueue.front();
+            waitingQueue.pop_front();
+
+            activeReaders++;
+            req-&gt;granted = true;
+            req-&gt;cv.notify_one();
+        }
+    }
+
+public:
+    void lockRead() {
+        auto req = make_shared&lt;Request&gt;(Type::READER);
+
+        unique_lock&lt;mutex&gt; lock(mtx);
+
+        waitingQueue.push_back(req);
+        admitNext();
+
+        req-&gt;cv.wait(lock, [&amp;] {
+            return req-&gt;granted;
+        });
+    }
+
+    void unlockRead() {
+        lock_guard&lt;mutex&gt; lock(mtx);
+
+        activeReaders--;
+
+        if (activeReaders == 0)
+            admitNext();
+    }
+
+    void lockWrite() {
+        auto req = make_shared&lt;Request&gt;(Type::WRITER);
+
+        unique_lock&lt;mutex&gt; lock(mtx);
+
+        waitingQueue.push_back(req);
+        admitNext();
+
+        req-&gt;cv.wait(lock, [&amp;] {
+            return req-&gt;granted;
+        });
+    }
+
+    void unlockWrite() {
+        lock_guard&lt;mutex&gt; lock(mtx);
+
+        writerActive = false;
+        admitNext();
+    }
+};</code></pre><p>A caller pairs <code>lockRead()</code> with <code>unlockRead()</code>, or <code>lockWrite()</code> with <code>unlockWrite()</code>. The database access runs between those calls. Use RAII guards if the operation can throw. Each wait checks <code>granted</code> under the mutex, so a grant before the actual wait is remembered and spurious wakeups do not bypass admission.</p><details><summary>Why reserve activeReaders before notified readers execute?</summary><div class="answer"><p>For <code>[R1, R2, W1, R3]</code>, reserve two readers while marking R1 and R2 granted. A thread may run the admission code before either notified reader runs. Without the reservation it could see zero readers and grant W1, violating exclusivity.</p></div></details><p>With eventual scheduling and completion, previously registered conflicting requests cannot be overtaken. Strict FIFO admission still permits reader batching and does not require the scheduler to run admitted readers in queue order.</p>
+    </section>
+  </article>
+  <footer>
+    <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/threads-sema.pdf">OSTEP semaphores</a>
+    <a href="https://eel.is/c++draft/thread.sema">C++ semaphore specification</a>
+  </footer>
+</main>
+</body>
+</html>
