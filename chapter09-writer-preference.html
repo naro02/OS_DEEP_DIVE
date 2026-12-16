@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Readers–Writers · Writer Preference · OS Deep Dive</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<main id="content" class="chapter">
+  <nav class="breadcrumb" aria-label="Site navigation"><a href="index.html">← All chapters</a></nav>
+  <header>
+    <p class="kicker">Chapter 09 · Concurrency</p>
+    <h1>Readers–Writers · Writer Preference</h1>
+    <p class="lede">Once a writer registers as waiting, existing readers finish and new readers wait. Follow the predicates through each step.</p>
+  </header>
+  <nav class="outline" aria-labelledby="outline-title">
+    <h2 id="outline-title">On this page</h2>
+    <ul><li><a href="#why">Why spinning under the mutex fails</a></li><li><a href="#code">C++ implementation from the session</a></li><li><a href="#trace">T1, T2, W1, T3, then W2</a></li><li><a href="#starvation">What writer preference guarantees</a></li></ul>
+  </nav>
+  <article aria-label="Revision notes">
+    <section id="why" aria-labelledby="why-title">
+      <h2 id="why-title">Why spinning under the mutex fails</h2>
+      <p>If a reader spins on <code>waitingWriters &gt; 0</code> while holding the mutex, a writer that needs that mutex to change shared state cannot make the predicate true. <code>cv.wait(lock, predicate)</code> releases the bookkeeping mutex while the reader sleeps and reacquires it before checking again.</p><div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table><thead><tr><th scope="col">Bookkeeping state</th><th scope="col">What it tracks</th></tr></thead><tbody><tr><td><code>activeReaders</code></td><td>Readers already admitted</td></tr><tr><td><code>waitingWriters</code></td><td>Writers registered but not admitted</td></tr><tr><td><code>writerActive</code></td><td>A writer has reserved exclusive access</td></tr></tbody></table></div><p>Readers enter only when no writer is active or waiting. Writers enter only when no writer or reader is active. A writer registers before waiting and atomically swaps its waiting status for the active flag under the same bookkeeping mutex. Database access occurs outside that mutex, guarded by the protocol.</p>
+    </section>
+
+    <section id="code" aria-labelledby="code-title">
+      <h2 id="code-title">C++ implementation from the session</h2>
+      <pre><code>mutex mtx;
+condition_variable cv;
+
+int activeReaders = 0;
+int waitingWriters = 0;
+bool writerActive = false;
+void readData() {
+    {
+        unique_lock&lt;mutex&gt; lock(mtx);
+
+        cv.wait(lock, [] {
+            return !writerActive &amp;&amp; waitingWriters == 0;
+        });
+
+        activeReaders++;
+    }
+
+    // Multiple readers can execute this concurrently
+    performRead();
+
+    {
+        lock_guard&lt;mutex&gt; lock(mtx);
+
+        activeReaders--;
+
+        if (activeReaders == 0) {
+            cv.notify_all();
+        }
+    }
+}
+void writeData() {
+    {
+        unique_lock&lt;mutex&gt; lock(mtx);
+
+        waitingWriters++;
+
+        cv.wait(lock, [] {
+            return activeReaders == 0 &amp;&amp; !writerActive;
+        });
+
+        waitingWriters--;
+        writerActive = true;
+    }
+
+    // Exclusive write access
+    performWrite();
+
+    {
+        lock_guard&lt;mutex&gt; lock(mtx);
+        writerActive = false;
+    }
+
+    cv.notify_all();
+}</code></pre><p>Use <code>&lt;mutex&gt;</code> and <code>&lt;condition_variable&gt;</code>. The last reader wakes waiters because the writer predicate may have become true. On writer exit, notify again so waiters can reevaluate. The implementation assumes operations complete normally. A production lock exposes RAII ownership to cover exceptional exits. A semaphore-and-counter variant was mentioned in the session as an interview option. The implementation practiced here uses the condition-variable predicates.</p>
+    </section>
+
+    <section id="trace" aria-labelledby="trace-title">
+      <h2 id="trace-title">T1, T2, W1, T3, then W2</h2>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table><thead><tr><th scope="col">Event</th><th scope="col">State change</th><th scope="col">Who waits?</th></tr></thead><tbody><tr><td>T1 and T2 begin reading</td><td>activeReaders → 2</td><td>Nobody yet. The mutex is free between bookkeeping steps.</td></tr><tr><td>W1 arrives</td><td>waitingWriters → 1</td><td>W1 sleeps because readers are active.</td></tr><tr><td>T3 arrives</td><td>No admission</td><td>T3 sleeps because a writer is waiting.</td></tr><tr><td>T1, then T2 finish</td><td>activeReaders → 1 → 0</td><td>The last reader notifies. T3’s predicate is still false.</td></tr><tr><td>W1 enters</td><td>waitingWriters drops, writerActive becomes true</td><td>T3 waits even when waitingWriters reaches zero.</td></tr><tr><td>W2 arrives while W1 writes</td><td>waitingWriters → 1</td><td>W2 waits because writerActive is true.</td></tr><tr><td>W1 exits</td><td>writerActive becomes false, notify all</td><td>W2 is eligible. T3 still waits because W2 registered.</td></tr></tbody></table></div><details><summary>What if T3 wakes and takes the mutex before W1?</summary><div class="answer"><p>T3 checks the predicate, sees a waiting writer, and sleeps again. The predicate grants admission. A notification does not dictate who runs next.</p></div></details>
+    </section>
+
+    <section id="starvation" aria-labelledby="starvation-title">
+      <h2 id="starvation-title">What writer preference guarantees</h2>
+      <p>New readers cannot indefinitely extend the active reader group once a writer registers. This closes the reader-barging failure of reader preference. An unending succession of waiting writers can keep readers out. There is no FIFO guarantee among competing writers either. The next step in the tutoring session was to let a common admission policy account for both types of request.</p><details><summary>Why is it safe to call performRead() outside the bookkeeping mutex?</summary><div class="answer"><p>The count stays positive until every admitted reader finishes. A writer checks that count before it sets its exclusive flag. The state lock is held around those admission and exit transitions.</p></div></details>
+    </section>
+  </article>
+  <footer>
+    <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/threads-cv.pdf">OSTEP condition variables</a>
+    <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/threads-sema.pdf">OSTEP semaphores</a>
+  </footer>
+</main>
+</body>
+</html>
