@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Deadlock and Progress · OS Deep Dive</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<main id="content" class="chapter">
+  <nav class="breadcrumb" aria-label="Site navigation"><a href="index.html">← All chapters</a></nav>
+  <header>
+    <p class="kicker">Chapter 06 · Concurrency</p>
+    <h1>Deadlock and Progress</h1>
+    <p class="lede">Separate a stuck cycle from starvation, livelock, and priority inversion. Then calculate whether a resource request is safe.</p>
+  </header>
+  <nav class="outline" aria-labelledby="outline-title">
+    <h2 id="outline-title">On this page</h2>
+    <ul><li><a href="#cycle">How a deadlock happens</a></li><li><a href="#ordering">Same function, different locks</a></li><li><a href="#strategies">Prevention, avoidance, and recovery</a></li><li><a href="#banker">Banker’s Algorithm by hand</a></li><li><a href="#progress">Starvation, livelock, and priority inversion</a></li></ul>
+  </nav>
+  <article aria-label="Revision notes">
+    <section id="cycle" aria-labelledby="cycle-title">
+      <h2 id="cycle-title">How a deadlock happens</h2>
+      <ol class="flow"><li>T1 takes A</li><li>T2 takes B</li><li>T1 waits for B</li><li>T2 waits for A</li></ol><p>The threads still execute their statements in order. Scheduler interleaving changes which thread executes next. An interrupt or yield, blocking for I/O, or a higher-priority runnable thread can cause a switch. On two cores the bad interleaving can occur even without a context switch. A timer cannot free a mutex held by either thread.</p><div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table><thead><tr><th scope="col">Coffman condition</th><th scope="col">In the A/B example</th></tr></thead><tbody><tr><td>Mutual exclusion</td><td>Only one owner per mutex.</td></tr><tr><td>Hold and wait</td><td>Each thread holds one resource while requesting another.</td></tr><tr><td>No resource preemption</td><td>The mutex cannot be taken away safely by scheduling the owner off the CPU.</td></tr><tr><td>Circular wait</td><td>T1 waits for T2 and T2 waits for T1.</td></tr></tbody></table></div><p>On one core an example instruction trace is <code>A1 → A2 → B1 → B2 → A3 → B3</code>. 100 lines of computation between two lock calls add opportunities to interleave but do not change acquisition order. That window can also exist between adjacent lock calls.</p>
+    </section>
+
+    <section id="ordering" aria-labelledby="ordering-title">
+      <h2 id="ordering-title">Same function, different locks</h2>
+      <p>If both threads call <code>lock(A); lock(B);</code> and T1 owns A, T2 blocks at A. The scheduler cannot make T2 skip that call and grab B. If both call <code>work(first, second)</code> but T1 passes <code>(A,B)</code> and T2 passes <code>(B,A)</code>, the order of actual resources is reversed even with identical code.</p><pre><code>void work(std::mutex&amp; first, std::mutex&amp; second) {
+    std::scoped_lock lock(first, second);
+    // Access state protected by both locks.
+}</code></pre><p>The tutoring alternative was <code>std::lock(first, second)</code> plus two <code>lock_guard</code>s with <code>std::adopt_lock</code>. Both assume distinct mutexes. A global order A &lt; B &lt; C permits A→B→C, A→C and B→C. C→A violates it. A consistent order prevents cycles involving those acquisitions. Other dependencies, callbacks, joins, and attempts to lock the same nonrecursive mutex still need their own reasoning.</p>
+    </section>
+
+    <section id="strategies" aria-labelledby="strategies-title">
+      <h2 id="strategies-title">Prevention, avoidance, and recovery</h2>
+      <p><strong>Prevention</strong> rules out a necessary condition: share a resource where semantics permit, acquire the full set up front or relinquish partial holds, preempt only resources that can be safely recovered, or impose global ordering. Releasing and retrying can lead to livelock if both contenders repeatedly take and drop their first lock together. <strong>Avoidance</strong> checks if a tentative allocation leaves a safe state. A safe state admits at least one completion order under declared maximum claims. An unsafe state removes that guarantee. <strong>Detection and recovery</strong> allow allocations, look for deadlock, and recover by rollback, termination, or safe resource recovery. A cycle in a wait-for graph is decisive in the simple single-instance model. Multiple resource instances require tracking quantities and who can finish.</p>
+    </section>
+
+    <section id="banker" aria-labelledby="banker-title">
+      <h2 id="banker-title">Banker’s Algorithm by hand</h2>
+      <p>Compute <code>need = max − allocation</code> and <code>available = total − sum(allocation)</code>. For multiple resource types compare vectors component-wise. Simulate any process whose need ≤ work. When it completes, add its current allocation to work. Repeat until all can finish or no candidate remains. A new request must fit both remaining need and availability before the safety simulation.</p><div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table><thead><tr><th scope="col">10 instances</th><th scope="col">Max</th><th scope="col">Allocated</th><th scope="col">Need</th></tr></thead><tbody><tr><td>P1</td><td>7</td><td>3</td><td>4</td></tr><tr><td>P2</td><td>5</td><td>2</td><td>3</td></tr><tr><td>P3</td><td>3</td><td>2</td><td>1</td></tr></tbody></table></div><p>Start at 3 available. P3 → P2 → P1 changes work from 3 to 5 to 7 to 10. P2 can also go first in this state.</p><div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table><thead><tr><th scope="col">12 instances</th><th scope="col">Max</th><th scope="col">Allocated</th><th scope="col">Need</th></tr></thead><tbody><tr><td>P1</td><td>8</td><td>4</td><td>4</td></tr><tr><td>P2</td><td>6</td><td>2</td><td>4</td></tr><tr><td>P3</td><td>5</td><td>3</td><td>2</td></tr><tr><td>P4</td><td>4</td><td>1</td><td>3</td></tr></tbody></table></div><p>Start at 2 available. P3 → P4 → P2 → P1 changes work from 2 to 5 to 6 to 8 to 12.</p><details><summary>Grant P1 two more instances in the 12-instance example?</summary><div class="answer"><p>Simulate first. Availability falls to zero, P1’s need becomes 2, and the other needs remain 4, 2, and 3. Nobody can finish. Defer the request even though two instances were initially free.</p></div></details>
+    </section>
+
+    <section id="progress" aria-labelledby="progress-title">
+      <h2 id="progress-title">Starvation, livelock, and priority inversion</h2>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table><thead><tr><th scope="col">Failure</th><th scope="col">What you observe</th><th scope="col">Tutoring example</th></tr></thead><tbody><tr><td>Deadlock</td><td>A waiting cycle cannot progress</td><td>T1 holds A, T2 holds B, each needs the other.</td></tr><tr><td>Starvation</td><td>The system progresses while one thread keeps missing its turn</td><td>Readers keep joining while a writer waits forever.</td></tr><tr><td>Livelock</td><td>Participants keep acting, with no useful progress</td><td>Two contenders repeatedly acquire one lock, fail <code>try_lock</code> on the other, release, and retry together.</td></tr></tbody></table></div><p>Under priority inversion, low-priority L holds A, high-priority H blocks on A, and medium-priority M keeps preempting L. M indirectly delays H. With priority inheritance, L temporarily runs with H’s effective priority so it can finish and release A. The inherited boost can be removed when the dependency ends.</p><details><summary>Do lock ordering and a preemptive scheduler solve the same problem?</summary><div class="answer"><p>Scheduling decides when runnable work runs. Lock ordering prevents a resource-dependency cycle by construction. Preemption alone cannot break a cycle of mutex owners.</p></div></details>
+    </section>
+  </article>
+  <footer>
+    <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/threads-bugs.pdf">OSTEP concurrency bugs</a>
+  </footer>
+</main>
+</body>
+</html>
