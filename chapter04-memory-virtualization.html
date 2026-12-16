@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Memory Virtualization · OS Deep Dive</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<main id="content" class="chapter">
+  <nav class="breadcrumb" aria-label="Site navigation"><a href="index.html">← All chapters</a></nav>
+  <header>
+    <p class="kicker">Chapter 04 · Virtualization</p>
+    <h1>Memory Virtualization</h1>
+    <p class="lede">Start with two processes reading the same virtual address, then follow the translation all the way to RAM or a page fault.</p>
+  </header>
+  <nav class="outline" aria-labelledby="outline-title">
+    <h2 id="outline-title">On this page</h2>
+    <ul><li><a href="#mapping">One virtual address, two possible physical frames</a></li><li><a href="#pages">Pages, frames, and the address calculation</a></li><li><a href="#hierarchy">Why page tables have levels</a></li><li><a href="#tlb">TLB hits, misses and faults</a></li><li><a href="#faults">Page faults, protection, and shared memory</a></li></ul>
+  </nav>
+  <article aria-label="Revision notes">
+    <section id="mapping" aria-labelledby="mapping-title">
+      <h2 id="mapping-title">One virtual address, two possible physical frames</h2>
+      <p>P1 has <code>x = 10</code> and P2 has <code>x = 20</code>. In the example, both use virtual address <code>0x1000</code>. P1 maps it to <code>0x5000</code> and P2 to <code>0x9000</code>. These values reveal nothing about the other process’s address space. The CPU generates a virtual address, the MMU translates it and checks access, and the OS creates and maintains the page tables and their permissions.</p><ol class="flow"><li>CPU produces virtual address</li><li>MMU looks up address-space translation</li><li>Check permissions</li><li>Access physical memory</li></ol><p>On x86-64, CR3 identifies the active page-table hierarchy and can hold PCID bits when enabled. An address-space switch can change this root. A thread switch within a process normally keeps the same address space. A typical PTE contains the frame and status or permission bits (present, writable, executable protection, accessed, dirty). The owning address space comes from the selected mapping hierarchy. A process ID is not required in each PTE.</p>
+    </section>
+
+    <section id="pages" aria-labelledby="pages-title">
+      <h2 id="pages-title">Pages, frames, and the address calculation</h2>
+      <p>A page and its corresponding physical frame have the same size. A 16 KiB virtual region can occupy four 4 KiB pages mapped to noncontiguous frames. For a 32-bit virtual address and 4 KiB pages, split 20 VPN bits and 12 offset bits. The offset stays unchanged because translation replaces the page number and preserves the byte position.</p><pre><code>page_size = 0x1000
+VPN       = VA // page_size
+offset    = VA % page_size
+PA        = PFN * page_size + offset</code></pre><details><summary>Translate 0x1234 if VPN 1 maps to PFN 5.</summary><div class="answer"><p>VPN = 1, offset = <code>0x234</code>, frame base = <code>0x5000</code>, physical address = <strong><code>0x5234</code></strong> (21044 decimal).</p></div></details><p>Page-table entries are prepared as needed. Mapping a range does not imply every page has a resident frame. Demand paging can allocate zero-filled pages on first touch or bring in file- or swap-backed pages when needed.</p>
+    </section>
+
+    <section id="hierarchy" aria-labelledby="hierarchy-title">
+      <h2 id="hierarchy-title">Why page tables have levels</h2>
+      <p>A flat table for the example has 2²⁰ entries. At four bytes each, that is 4 MiB per address space even when the mappings are sparse. With a two-level table, a 4 KiB directory can point to second-level tables only for regions that need them. A 4 KiB table contains 4096 ÷ 4 = 1024 entries, so each index needs 10 bits. Each such table covers 4 MiB of virtual address space. Count the regions touched when estimating table allocation. A 10 MiB footprint can occupy different numbers of tables depending on its placement.</p><ol class="flow"><li>Directory index (10 bits)</li><li>Page-table index (10 bits)</li><li>Page offset (12 bits)</li></ol><p>For <code>0x12345678</code>, extract directory index <code>0x48</code>, table index <code>0x345</code>, and offset <code>0x678</code>. Follow the directory entry to the second-level table, read the PTE at index <code>0x345</code>, then add <code>0x678</code> to the frame base. The bit widths are for this 32-bit teaching model. Real page-table hierarchies and entry formats vary.</p>
+    </section>
+
+    <section id="tlb" aria-labelledby="tlb-title">
+      <h2 id="tlb-title">TLB hits, misses and faults</h2>
+      <p>The TLB caches address translations and access attributes. Spatial locality reuses one translation for many nearby addresses. Temporal locality reuses translations for recently accessed pages. After a miss the system walks the tables (in hardware on common architectures, or with software assistance on others). A valid mapping can refill the TLB and complete the access without a page fault. A missing mapping or disallowed access needs exception handling.</p><div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table><thead><tr><th scope="col">Single-level timing model</th><th scope="col">Calculation</th></tr></thead><tbody><tr><td>Hit</td><td>10 ns lookup + 100 ns memory = 110 ns</td></tr><tr><td>Miss with valid mapping</td><td>10 ns lookup + 100 ns page-table access + 100 ns data access = 210 ns</td></tr><tr><td>90% hits</td><td>0.90 × 110 + 0.10 × 210 = <strong>120 ns</strong></td></tr><tr><td>95% hits</td><td>0.95 × 110 + 0.05 × 210 = <strong>115 ns</strong></td></tr><tr><td>No TLB (same model)</td><td>100 ns page-table access + 100 ns data access = 200 ns</td></tr></tbody></table></div><p>These calculations assume serial lookup and one page-table memory access on a miss. An ASID (PCID on x86) tags an address space. The same VPN can safely map to frame 100 under one tag and frame 900 under another. The tag need not be a PID. The OS may invalidate translations on address-space changes or when a mapping changes. A <strong>TLB shootdown</strong> invalidates stale translations on other cores that may have cached them.</p>
+    </section>
+
+    <section id="faults" aria-labelledby="faults-title">
+      <h2 id="faults-title">Page faults, protection, and shared memory</h2>
+      <ol class="flow"><li>CPU raises a fault for the current access</li><li>Kernel checks address and access permissions</li><li>If recoverable, allocate or reclaim a frame and obtain the page</li><li>Update the PTE and invalidate stale translations as required</li><li>Return and retry the faulting instruction</li></ol><p>If a page must be fetched from storage, the blocked thread can yield the CPU while I/O completes. A minor fault can be resolved without fetching that page from storage, for example zero-fill, a cached mapping, or a copy-on-write fault with resident data. A major fault needs I/O in the ordinary Linux teaching example. A write to a resident read-only page still faults. If the mapping is copy-on-write, the kernel can give the writer a private writable frame, update its mapping, and retry. If writing is invalid, the OS can deliver an error such as <code>SIGSEGV</code>.</p><details><summary>Can different VPNs map to the same PFN?</summary><div class="answer"><p>Yes. The OS can map the same shared-memory object into both address spaces. P1’s <code>0x1000</code> and P2’s <code>0x8000</code> can point to the same backing page (the chat also used frame 42 as a separate example). If P1 places 100 there, P2 can read it after proper synchronization. Shared mapping provides access. Threads or processes still need synchronization for concurrent updates.</p></div></details><details><summary>A TLB miss occurs and the table has a present, writable entry. Do we read from disk?</summary><div class="answer"><p>There is no page-in for this access. Use the valid translation and refill the TLB if appropriate. Presence and permission are distinct checks.</p></div></details><p>The three goals in the tutoring wrap-up were abstraction, protection or controlled sharing, and flexible use of physical memory.</p>
+    </section>
+  </article>
+  <footer>
+    <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/vm-paging.pdf">OSTEP paging</a>
+    <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/vm-tlbs.pdf">OSTEP TLBs</a>
+    <a href="https://www.kernel.org/doc/html/latest/mm/page_tables.html">Linux page tables and fault handling</a>
+  </footer>
+</main>
+</body>
+</html>
