@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Readers–Writers · Reader Preference · OS Deep Dive</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<main id="content" class="chapter">
+  <nav class="breadcrumb" aria-label="Site navigation"><a href="index.html">← All chapters</a></nav>
+  <header>
+    <p class="kicker">Chapter 02 · Concurrency</p>
+    <h1>Readers–Writers · Reader Preference</h1>
+    <p class="lede">Let readers share a database while preserving exclusive writes. See exactly what happens when a new reader arrives behind a writer.</p>
+  </header>
+  <nav class="outline" aria-labelledby="outline-title">
+    <h2 id="outline-title">On this page</h2>
+    <ul><li><a href="#rules">What access combinations are legal?</a></li><li><a href="#entry">First reader acquires, last reader releases</a></li><li><a href="#trace">Trace an active writer and two arriving readers</a></li><li><a href="#starvation">Reader preference and practical locks</a></li></ul>
+  </nav>
+  <article aria-label="Revision notes">
+    <section id="rules" aria-labelledby="rules-title">
+      <h2 id="rules-title">What access combinations are legal?</h2>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table><thead><tr><th scope="col">Concurrent access</th><th scope="col">Allowed?</th></tr></thead><tbody><tr><td>Multiple readers</td><td>Yes</td></tr><tr><td>One writer by itself</td><td>Yes</td></tr><tr><td>Reader plus writer</td><td>No</td></tr><tr><td>Two writers</td><td>No</td></tr></tbody></table></div><p>A single mutex around every operation is safe under a consistent protocol, but serializes all reads. A binary semaphore taken individually by each reader has the same restriction. Adding a second writer-only mutex does not let readers pass the first semaphore. Use one permit for the <em>group</em> of readers.</p>
+    </section>
+
+    <section id="entry" aria-labelledby="entry-title">
+      <h2 id="entry-title">First reader acquires, last reader releases</h2>
+      <p>Start with <code>readerCount = 0</code> and one <code>writeSem</code> permit. The first reader takes the permit under <code>readerMutex</code>. The next readers increment the count and share the group’s access. As readers finish, only the last transition from 1 to 0 releases the permit. With three readers, arrivals change the count from 0→1→2→3 and departures from 3→2→1→0. The bookkeeping mutex is released before doing the read.</p><pre><code>mutex readerMutex;
+binary_semaphore writeSem(1);
+
+int readerCount = 0;
+void readData() {
+    {
+        lock_guard&lt;mutex&gt; lock(readerMutex);
+
+        readerCount++;
+
+        if (readerCount == 1) {
+            writeSem.acquire();
+        }
+    }
+
+    performRead();
+
+    {
+        lock_guard&lt;mutex&gt; lock(readerMutex);
+
+        readerCount--;
+
+        if (readerCount == 0) {
+            writeSem.release();
+        }
+    }
+}
+
+void writeData() {
+    writeSem.acquire();
+    performWrite();
+    writeSem.release();
+}</code></pre><p>The snippets use C++20 semaphores. Assume every access follows the protocol and database operations complete normally. The first and last readers can be different threads. A semaphore allows that pair of operations. A <code>std::mutex</code> unlocked by a different owner has undefined behavior.</p>
+    </section>
+
+    <section id="trace" aria-labelledby="trace-title">
+      <h2 id="trace-title">Trace an active writer and two arriving readers</h2>
+      <ol class="flow"><li>Writer holds writeSem and writes</li><li>T1 takes readerMutex, increments 0→1, and waits on writeSem</li><li>T2 waits for readerMutex</li><li>Writer releases writeSem independently</li><li>T1 acquires permit, releases readerMutex, then T2 can join</li></ol><p>During the first reader’s blocked admission, the count includes a pending first reader. It is not a count of threads already executing <code>performRead()</code> at every instant. The increment, first-reader test, and permit acquisition form one protected admission step. If T1 releases the bookkeeping mutex after incrementing to 1, T2 can increment to 2 before T1 checks. Both can think they are a later reader and neither takes the permit. The unsynchronized count read is also a C++ data race.</p>
+    </section>
+
+    <section id="starvation" aria-labelledby="starvation-title">
+      <h2 id="starvation-title">Reader preference and practical locks</h2>
+      <details><summary>T1 and T2 read. T3 waits to write. Can new reader T4 enter?</summary><div class="answer"><p>Yes, if a reader group is still active. T4 joins without acquiring a new permit. If readers keep overlapping and the count never goes to zero, T3 can starve.</p></div></details><details><summary>Does releasing the writer semaphore guarantee the next thread runs immediately?</summary><div class="answer"><p>No. A permit can become available, but CPU scheduling and ordering among competing waiters are separate.</p></div></details><p>In practical C++17 code, <code>std::shared_mutex</code> with <code>std::shared_lock</code> for readers and <code>std::unique_lock</code> for writers provides shared/exclusive ownership. The standard interface gives no FIFO or preference guarantee. This differs from replacing the reader-group semaphore with a mutex.</p><pre><code>#include &lt;shared_mutex&gt;
+using namespace std;
+
+shared_mutex rwMutex;
+
+void readData() {
+    shared_lock&lt;shared_mutex&gt; lock(rwMutex);
+
+    performRead();
+}
+
+void writeData() {
+    unique_lock&lt;shared_mutex&gt; lock(rwMutex);
+
+    performWrite();
+}</code></pre>
+    </section>
+  </article>
+  <footer>
+    <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/threads-sema.pdf">OSTEP Readers–Writers locks</a>
+    <a href="https://eel.is/c++draft/thread.sharedmutex.requirements">C++ shared mutex requirements</a>
+  </footer>
+</main>
+</body>
+</html>
