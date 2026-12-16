@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Producer–Consumer · OS Deep Dive</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<main id="content" class="chapter">
+  <nav class="breadcrumb" aria-label="Site navigation"><a href="index.html">← All chapters</a></nav>
+  <header>
+    <p class="kicker">Chapter 01 · Concurrency</p>
+    <h1>Producer–Consumer</h1>
+    <p class="lede">Reason through empty and full states, then put the acquire, queue operation, and release in the right order.</p>
+  </header>
+  <nav class="outline" aria-labelledby="outline-title">
+    <h2 id="outline-title">On this page</h2>
+    <ul><li><a href="#model">The bounded buffer</a></li><li><a href="#implementation">Corrected C++20 practice program</a></li><li><a href="#deadlock">Reproduce the full-buffer deadlock</a></li></ul>
+  </nav>
+  <article aria-label="Revision notes">
+    <section id="model" aria-labelledby="model-title">
+      <h2 id="model-title">The bounded buffer</h2>
+      <p>A producer creates items and appends them, and a consumer removes and uses them. A full buffer blocks producers, an empty buffer blocks consumers, and access to the queue needs mutual exclusion. Start with three slots to trace the rules and capacity five for the C++ practice program.</p><div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table><thead><tr><th scope="col">State</th><th scope="col">Initial value</th><th scope="col">Meaning</th></tr></thead><tbody><tr><td><code>emptySlots</code></td><td>Capacity</td><td>Permits reservable by producers.</td></tr><tr><td><code>fullSlots</code></td><td>0</td><td>Permits reservable by consumers.</td></tr><tr><td><code>mtx</code></td><td>Unlocked</td><td>Guards push, front, and pop. Two producers can reserve separate slots and still race on the same queue if this is omitted.</td></tr></tbody></table></div><ol class="flow"><li>Producer prepares item</li><li>Acquire empty</li><li>Lock and push</li><li>Unlock and release full</li></ol><ol class="flow"><li>Acquire full</li><li>Lock and pop</li><li>Unlock and release empty</li><li>Consumer processes item</li></ol><p>Permits can be in flight. A producer can reserve an empty slot before insertion, or a consumer can reserve an item before removal. Instantaneous permit counts need not equal queue counts while operations are in flight. A permit reserves capacity or an item. The mutex protects the physical container.</p>
+    </section>
+
+    <section id="implementation" aria-labelledby="implementation-title">
+      <h2 id="implementation-title">Corrected C++20 practice program</h2>
+      <p>Use <code>counting_semaphore&lt;CAPACITY&gt; shown(0)</code> where the template argument is a guaranteed lower bound on the maximum count, and the constructor sets the initial count. The zero-initialized full semaphore must still be able to count to capacity. Correct the misplaced brace in <code>buffer.push(item)</code>, let the consumer return its own item instead of accepting one, and start a producer and consumer in <code>main()</code> to exercise the queue.</p><pre><code>#include &lt;iostream&gt;
+#include &lt;mutex&gt;
+#include &lt;queue&gt;
+#include &lt;thread&gt;
+#include &lt;semaphore&gt;
+using namespace std;
+
+constexpr int CAPACITY = 5;
+
+counting_semaphore&lt;CAPACITY&gt; emptySlots(CAPACITY);
+counting_semaphore&lt;CAPACITY&gt; fullSlots(0);
+
+mutex mtx;
+queue&lt;int&gt; buffer;
+
+void producer(int item) {
+    emptySlots.acquire();
+
+    {
+        lock_guard&lt;mutex&gt; guard(mtx);
+        buffer.push(item);
+    }
+
+    fullSlots.release();
+}
+
+int consumer() {
+    fullSlots.acquire();
+
+    int item;
+
+    {
+        lock_guard&lt;mutex&gt; guard(mtx);
+        item = buffer.front();
+        buffer.pop();
+    }
+
+    emptySlots.release();
+
+    return item;
+}
+
+int main() {
+    thread t1([] {
+        for (int i = 1; i &lt;= 10; i++) {
+            producer(i);
+        }
+    });
+
+    thread t2([] {
+        for (int i = 1; i &lt;= 10; i++) {
+            int item = consumer();
+            cout &lt;&lt; "Consumed: " &lt;&lt; item &lt;&lt; '\n';
+        }
+    });
+
+    t1.join();
+    t2.join();
+
+    return 0;
+}</code></pre><p>The sketch transfers ten items and assumes queue operations complete normally. A production queue needs a shutdown protocol and an approach for restoring a permit if an operation throws.</p>
+    </section>
+
+    <section id="deadlock" aria-labelledby="deadlock-title">
+      <h2 id="deadlock-title">Reproduce the full-buffer deadlock</h2>
+      <p>Initially, capacity is three, <code>emptySlots = 0</code> and <code>fullSlots = 3</code>. The incorrect producer locks <code>mtx</code> before waiting for <code>emptySlots</code>. It cannot insert until a consumer frees a slot. The consumer acquires a full permit, then blocks on the mutex and cannot remove the item. The producer waits for an empty permit while holding the mutex. The consumer waits for the mutex while holding a full permit.</p><ol class="flow"><li>Producer holds mutex, needs empty permit</li><li>Consumer has full permit, needs mutex</li><li>Neither can complete</li></ol><p>Mutual exclusion, hold and wait, no forcible release of the mutex, and circular wait are all present. Acquire the semaphore permit before the mutex on both paths.</p><details><summary>With one slot, C1 arrives first, then P1, then P2 before C1 removes the item. What happens?</summary><div class="answer"><p>C1 initially blocks on full. P1 reserves the slot, adds an item and releases full. P2 waits on empty until C1 removes that item and releases empty.</p></div></details><details><summary>Why release the opposite permit only after updating the buffer?</summary><div class="answer"><p>A full permit advertises an item available to remove. An empty permit advertises capacity available to reuse. Signal after the update establishes that fact.</p></div></details>
+    </section>
+  </article>
+  <footer>
+    <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/threads-sema.pdf">OSTEP semaphores</a>
+    <a href="https://eel.is/c++draft/thread.sema">C++ semaphore specification</a>
+  </footer>
+</main>
+</body>
+</html>
